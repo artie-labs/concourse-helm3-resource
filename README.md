@@ -155,6 +155,15 @@ Override `HELM_REF` and `HELM_VERSION` as build args to try another commit.
 
 -   `gcloud_k8s_zone`: _Optional_ Mandatory if `gcloud_cluster_auth` is set to true. Pass gcloud kubernetes cluster zone.
 
+-   `gcloud_aws_identity`: _Optional._ Sign in with an AWS role through Workload Identity Federation instead of a service account key. All of these are required in it:
+    -   `workload_identity_provider`: `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`.
+    -   `service_account`: email of the Google service account to impersonate.
+    -   `role_arn`: the AWS role to assume.
+    -   `role_session_name`: session name for the role. The provider can require a specific one.
+    -   `access_key_id` and `secret_access_key`: the AWS user that assumes the role.
+
+    The AWS session lasts one hour, so one put can't run longer than that.
+
 ## Source options for DigitalOcean
 
 -   `digitalocean.cluster_id` _Optional._ ClusterID on digitalocean to fetch kubeconfig.

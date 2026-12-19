@@ -251,6 +251,53 @@ setup_azure_kubernetes() {
   echo "done setting up kubeconfig for AKS"
 }
 
+# Signs gcloud in with an AWS role through Workload Identity Federation, so no service account key is needed.
+sign_in_to_gcp_with_aws() {
+  payload=$1
+
+  workload_identity_provider=$(jq -r '.source.gcloud_aws_identity.workload_identity_provider // ""' < $payload)
+  service_account=$(jq -r '.source.gcloud_aws_identity.service_account // ""' < $payload)
+  role_arn=$(jq -r '.source.gcloud_aws_identity.role_arn // ""' < $payload)
+  role_session_name=$(jq -r '.source.gcloud_aws_identity.role_session_name // ""' < $payload)
+  access_key_id=$(jq -r '.source.gcloud_aws_identity.access_key_id // ""' < $payload)
+  secret_access_key=$(jq -r '.source.gcloud_aws_identity.secret_access_key // ""' < $payload)
+
+  if [ -z "$workload_identity_provider" ] || [ -z "$service_account" ] || [ -z "$role_arn" ] || [ -z "$role_session_name" ] || [ -z "$access_key_id" ] || [ -z "$secret_access_key" ]; then
+    echo "invalid payload for gcloud_aws_identity, please pass all required params (workload_identity_provider, service_account, role_arn, role_session_name, access_key_id, secret_access_key)"
+    exit 1
+  fi
+
+  echo "role_arn=${role_arn} role_session_name=${role_session_name}"
+  # Assigned on its own line so that a failure stops the script.
+  aws_session=$(AWS_ACCESS_KEY_ID="$access_key_id" AWS_SECRET_ACCESS_KEY="$secret_access_key" aws sts assume-role \
+    --region us-east-1 \
+    --role-arn "$role_arn" \
+    --role-session-name "$role_session_name" \
+    --query Credentials \
+    --output json)
+
+  # Exported because kubectl and helm call gcloud again for a token, and gcloud then reads these.
+  AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<< "$aws_session")
+  AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<< "$aws_session")
+  AWS_SESSION_TOKEN=$(jq -r .SessionToken <<< "$aws_session")
+  export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+  export AWS_REGION=us-east-1
+
+  # Holds no secret.
+  jq -n --arg provider "$workload_identity_provider" --arg service_account "$service_account" '{
+    type: "external_account",
+    audience: ("//iam.googleapis.com/" + $provider),
+    subject_token_type: "urn:ietf:params:aws:token-type:aws4_request",
+    token_url: "https://sts.googleapis.com/v1/token",
+    service_account_impersonation_url: ("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + $service_account + ":generateAccessToken"),
+    credential_source: {
+      environment_id: "aws1",
+      regional_cred_verification_url: "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+    }
+  }' > /gcloud-aws.json
+  gcloud auth login --quiet --cred-file=/gcloud-aws.json
+}
+
 setup_gcp_kubernetes() {
   payload=$1
   source=$2
@@ -260,13 +307,16 @@ setup_gcp_kubernetes() {
   gcloud_project_name=$(jq -r '.source.gcloud_project_name // ""' < $payload)
   gcloud_k8s_cluster_name=$(jq -r '.source.gcloud_k8s_cluster_name // ""' < $payload)
   gcloud_k8s_zone=$(jq -r '.source.gcloud_k8s_zone // ""' < $payload)
+  use_aws_identity=$(jq -r '.source|has("gcloud_aws_identity")' < $payload)
 
   if [ -z "$gcloud_project_name" ] || [ -z "$gcloud_k8s_cluster_name" ] || [ -z "$gcloud_k8s_zone" ]; then
     echo "invalid payload for gcloud auth, please pass all required params"
     exit 1
   fi
 
-  if [ "$gcloud_workload_identity_enabled" == "false" ]; then
+  if [ "$use_aws_identity" = true ]; then
+    sign_in_to_gcp_with_aws $payload
+  elif [ "$gcloud_workload_identity_enabled" == "false" ]; then
     if [ -z "$gcloud_service_account_key_file" ]; then
       echo "invalid payload for gcloud auth, please pass all required params"
       exit 1
