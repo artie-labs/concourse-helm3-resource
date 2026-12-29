@@ -248,6 +248,44 @@ t_plugin_local_dir() {
   plugin_install '[{"url": "plugins/local-plugin"}]' && has '^local-plugin'
 }
 
+# ---------------------------------------------------------------------------- azure
+
+# azure_setup <source.azure json>: run the resource's AKS setup inside the image with fake aws, az and curl, which log
+# how they were called. Prints the user kubectl ends up with.
+azure_setup() {
+  jq -n --argjson az "$1" '{source: {azure: ({subscription_id: "sub", resource_group: "rg", cluster_name: "aks"} + $az)}}' > "$WORK/azure.json"
+  docker run --rm -v "$WORK:/work" -v "$WORK/src:/src" -e AKS_USER="${AKS_USER:-}" -e PATH=/src/fake-cloud:/usr/local/bin:/usr/bin:/bin \
+    "$IMAGE" bash -c 'source /opt/resource/common.sh; setup_azure_kubernetes /work/azure.json /src >&2
+      kubectl config view --minify --raw -o json | jq -c ".users[0].user"' > "$OUT" 2> "$LOG"
+}
+AWS_IDENTITY='{"tenant_id": "tenant", "client_id": "client", "audience": "api://AzureADTokenExchange/customer", "role_arn": "arn:aws:iam::1:role/r", "role_session_name": "customer", "access_key_id": "user-key", "secret_access_key": "user-secret"}'
+
+t_azure_aws_identity() {
+  azure_setup "{\"aws_identity\": $AWS_IDENTITY}" \
+    && has '^aws sts assume-role .*--role-arn arn:aws:iam::1:role/r --role-session-name customer' \
+    && has '^curl .*Audience.member.1=api://AzureADTokenExchange/customer' \
+    && has '^az login --service-principal --username client --tenant tenant --federated-token web-identity-token' \
+    && lacks '^curl .*session-secret' && lacks 'user-secret' \
+    && ok "$(cat "$OUT")" '{"token":"aks-token"}'
+}
+t_azure_aws_identity_missing() {
+  ! azure_setup "{\"aws_identity\": $(jq -c 'del(.audience)' <<< "$AWS_IDENTITY")}" \
+    && has 'invalid payload for azure.aws_identity' && lacks '^(aws|az|curl) '
+}
+t_azure_aws_identity_refused() {
+  ! azure_setup "{\"aws_identity\": $(jq -c '.audience = "refused"' <<< "$AWS_IDENTITY")}" \
+    && has 'failed to get a web identity token from AWS: AccessDenied' && lacks '^az '
+}
+t_azure_service_principal() {
+  azure_setup '{"service_principal": {"tenant_id": "tenant", "client_id": "client", "client_secret": "secret"}}' \
+    && has '^az login --service-principal --username client --password secret --tenant tenant' \
+    && lacks '^(aws|curl) ' && ok "$(cat "$OUT")" '{"token":"aks-token"}'
+}
+t_azure_local_account() {
+  AKS_USER=certificate azure_setup '{"service_principal": {"tenant_id": "tenant", "client_id": "client", "client_secret": "secret"}}' \
+    && lacks 'get-access-token' && ok "$(cat "$OUT")" '{"username":"local-account"}'
+}
+
 # ---------------------------------------------------------------------------- postgres
 
 PG_SOURCE="{\"namespace\": \"pg\", \"release\": \"pg\", \"env_vars\": {\"HELM_DRIVER\": \"sql\", \"HELM_DRIVER_SQL_CONNECTION_STRING\": \"$PG_URL\"}}"
@@ -324,6 +362,12 @@ run_case plugins "tarball without keyring fails" t_plugin_no_keyring
 run_case plugins "Git URL fails by default" t_plugin_git_default
 run_case plugins "Git URL with verify false" t_plugin_git_unverified
 run_case plugins "local plugin directory" t_plugin_local_dir
+
+run_case azure "AWS identity" t_azure_aws_identity
+run_case azure "AWS identity with a missing field" t_azure_aws_identity_missing
+run_case azure "AWS identity refused by AWS" t_azure_aws_identity_refused
+run_case azure "service principal" t_azure_service_principal
+run_case azure "service principal on a cluster with local accounts" t_azure_local_account
 
 run_case postgres "Helm 3 writes history" t_pg_helm3_history
 run_case postgres "upgrade over Helm 3 history, schema unchanged" t_pg_upgrade

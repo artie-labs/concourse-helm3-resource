@@ -190,8 +190,16 @@ Override `HELM_REF` and `HELM_VERSION` as build args to try another commit.
 -   `azure.service_principal.tenant_id` _Optional._ Azure AD tenant ID for service principal authentication
 -   `azure.service_principal.client_id` _Optional._ Service principal client ID (application ID)
 -   `azure.service_principal.client_secret` _Optional._ Service principal client secret
+-   `azure.aws_identity` _Optional._ Sign in with an AWS role through a federated credential instead of a client secret. The AWS account needs outbound web identity federation turned on. All of these are required in it:
+    -   `tenant_id` and `client_id`: the managed identity or application that trusts the role.
+    -   `audience`: the audience its federated credential accepts.
+    -   `role_arn`: the AWS role to assume. It needs `sts:GetWebIdentityToken`.
+    -   `role_session_name`: session name for the role.
+    -   `access_key_id` and `secret_access_key`: the AWS user that assumes the role.
 
-**Note:** If `azure.service_principal` is not provided, the resource will attempt to use managed identity authentication (useful when Concourse workers are running in Azure).
+**Note:** For a cluster that uses Entra sign-in, the resource gives kubectl a token that lasts about an hour, so one put can't run longer than that.
+
+**Note:** If neither `azure.service_principal` nor `azure.aws_identity` is provided, the resource will attempt to use managed identity authentication (useful when Concourse workers are running in Azure).
 
 ## Behavior
 

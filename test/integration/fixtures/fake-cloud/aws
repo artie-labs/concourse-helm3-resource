@@ -1,0 +1,3 @@
+#!/bin/bash
+echo "aws $*" >&2
+echo '{"AccessKeyId": "session-key", "SecretAccessKey": "session-secret", "SessionToken": "session-token"}'

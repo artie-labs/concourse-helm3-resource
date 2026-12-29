@@ -192,7 +192,7 @@ setup_azure_kubernetes() {
 #  source.azure.subscription_id
 #  source.azure.resource_group
 #  source.azure.cluster_name
-#  source.azure.service_principal (optional)
+#  source.azure.aws_identity or source.azure.service_principal (both optional)
   payload=$1
   source=$2
 
@@ -207,7 +207,11 @@ setup_azure_kubernetes() {
 
   use_service_principal_auth=$(jq -r '.source.azure|has("service_principal")' < $payload)
 
-  if [ "${use_service_principal_auth}" = true ]; then
+  use_aws_identity=$(jq -r '.source.azure|has("aws_identity")' < $payload)
+
+  if [ "$use_aws_identity" = true ]; then
+    sign_in_to_azure_with_aws $payload
+  elif [ "${use_service_principal_auth}" = true ]; then
     echo "proceed with service principal to set up kubeconfig."
     
     tenant_id=$(jq -r '.source.azure.service_principal.tenant_id // ""' < $payload)
@@ -227,20 +231,15 @@ setup_azure_kubernetes() {
       --password "${client_secret}" \
       --tenant "${tenant_id}" \
       --output none
-
-    # Set the subscription
-    az account set --subscription "${subscription_id}"
-
   else
     # defaults to use managed identity
     echo "no service principal specified. Fallback to use managed identity of the instance to set up kubeconfig"
     
     # Login using managed identity (for Concourse workers running in Azure)
     az login --identity --output none
-    
-    # Set the subscription
-    az account set --subscription "${subscription_id}"
   fi
+
+  az account set --subscription "${subscription_id}"
 
   # Get AKS credentials and configure kubectl
   az aks get-credentials \
@@ -248,7 +247,74 @@ setup_azure_kubernetes() {
     --name "${cluster_name}" \
     --overwrite-existing
 
+  # Clusters that use Entra sign-in return a kubeconfig that runs kubelogin, which this image doesn't have, so give
+  # kubectl a token instead. 6dae42f8... is the AKS API server's application ID, the same in every tenant.
+  exec_command=$(kubectl config view --minify --output jsonpath='{.users[0].user.exec.command}')
+  if [ "$exec_command" = kubelogin ]; then
+    aks_token=$(az account get-access-token --resource 6dae42f8-4368-4678-94ff-3960e28e3630 --query accessToken --output tsv)
+    kubectl config set-credentials entra-token --token="$aks_token"
+    kubectl config set-context --current --user=entra-token
+  fi
+
   echo "done setting up kubeconfig for AKS"
+}
+
+# assume_aws_role <role arn> <session name> <access key id> <secret access key>: prints the session credentials as JSON.
+assume_aws_role() {
+  AWS_ACCESS_KEY_ID="$3" AWS_SECRET_ACCESS_KEY="$4" aws sts assume-role \
+    --region us-east-1 \
+    --role-arn "$1" \
+    --role-session-name "$2" \
+    --query Credentials \
+    --output json
+}
+
+# Signs az in with an AWS role through a federated credential, so no client secret is needed.
+sign_in_to_azure_with_aws() {
+  payload=$1
+
+  tenant_id=$(jq -r '.source.azure.aws_identity.tenant_id // ""' < $payload)
+  client_id=$(jq -r '.source.azure.aws_identity.client_id // ""' < $payload)
+  audience=$(jq -r '.source.azure.aws_identity.audience // ""' < $payload)
+  role_arn=$(jq -r '.source.azure.aws_identity.role_arn // ""' < $payload)
+  role_session_name=$(jq -r '.source.azure.aws_identity.role_session_name // ""' < $payload)
+  access_key_id=$(jq -r '.source.azure.aws_identity.access_key_id // ""' < $payload)
+  secret_access_key=$(jq -r '.source.azure.aws_identity.secret_access_key // ""' < $payload)
+
+  if [ -z "$tenant_id" ] || [ -z "$client_id" ] || [ -z "$audience" ] || [ -z "$role_arn" ] || [ -z "$role_session_name" ] || [ -z "$access_key_id" ] || [ -z "$secret_access_key" ]; then
+    echo "invalid payload for azure.aws_identity, please pass all required params (tenant_id, client_id, audience, role_arn, role_session_name, access_key_id, secret_access_key)"
+    exit 1
+  fi
+
+  echo "tenant_id=${tenant_id} client_id=${client_id} audience=${audience} role_arn=${role_arn} role_session_name=${role_session_name}"
+  aws_session=$(assume_aws_role "$role_arn" "$role_session_name" "$access_key_id" "$secret_access_key")
+
+  web_identity_token=$(aws_web_identity_token "$audience" "$aws_session")
+  az login --service-principal \
+    --username "$client_id" \
+    --tenant "$tenant_id" \
+    --federated-token "$web_identity_token" \
+    --output none
+}
+
+# aws_web_identity_token <audience> <session credentials json>: prints a five-minute token that AWS signs for the role.
+# Called with curl because the pinned aws-cli is older than this API.
+aws_web_identity_token() {
+  # The credentials go in on stdin to stay out of the process list.
+  if ! response=$(jq -r '"user = \"\(.AccessKeyId):\(.SecretAccessKey)\"\nheader = \"x-amz-security-token: \(.SessionToken)\""' <<< "$2" |
+    curl --config - --silent --show-error --fail-with-body --max-time 30 \
+      --aws-sigv4 "aws:amz:us-east-1:sts" \
+      --header "Accept: application/json" \
+      --data-urlencode "Action=GetWebIdentityToken" \
+      --data-urlencode "Version=2011-06-15" \
+      --data-urlencode "Audience.member.1=$1" \
+      --data-urlencode "SigningAlgorithm=RS256" \
+      --data-urlencode "DurationSeconds=300" \
+      https://sts.us-east-1.amazonaws.com/); then
+    echo "failed to get a web identity token from AWS: $response" >&2
+    return 1
+  fi
+  jq -er .GetWebIdentityTokenResponse.GetWebIdentityTokenResult.WebIdentityToken <<< "$response"
 }
 
 # Signs gcloud in with an AWS role through Workload Identity Federation, so no service account key is needed.
@@ -269,12 +335,7 @@ sign_in_to_gcp_with_aws() {
 
   echo "role_arn=${role_arn} role_session_name=${role_session_name}"
   # Assigned on its own line so that a failure stops the script.
-  aws_session=$(AWS_ACCESS_KEY_ID="$access_key_id" AWS_SECRET_ACCESS_KEY="$secret_access_key" aws sts assume-role \
-    --region us-east-1 \
-    --role-arn "$role_arn" \
-    --role-session-name "$role_session_name" \
-    --query Credentials \
-    --output json)
+  aws_session=$(assume_aws_role "$role_arn" "$role_session_name" "$access_key_id" "$secret_access_key")
 
   # Exported because kubectl and helm call gcloud again for a token, and gcloud then reads these.
   AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<< "$aws_session")
