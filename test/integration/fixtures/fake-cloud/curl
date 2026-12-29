@@ -1,0 +1,6 @@
+#!/bin/bash
+echo "curl $*" >&2
+config=$(cat)
+if [[ "$*" == *refused* ]]; then echo AccessDenied; exit 22; fi
+[[ "$config" == *'user = "session-key:session-secret"'* && "$config" == *'header = "x-amz-security-token: session-token"'* ]] || exit 1
+echo '{"GetWebIdentityTokenResponse": {"GetWebIdentityTokenResult": {"WebIdentityToken": "web-identity-token"}}}'

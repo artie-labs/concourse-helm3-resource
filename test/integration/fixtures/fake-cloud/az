@@ -1,0 +1,14 @@
+#!/bin/bash
+echo "az $*" >&2
+case "$*" in
+  "aks get-credentials"*)
+    kubectl config set-cluster aks --server=https://aks.example.com
+    if [ "$AKS_USER" = certificate ]; then
+      kubectl config set-credentials aks --username=local-account
+    else
+      kubectl config set-credentials aks --exec-api-version=client.authentication.k8s.io/v1beta1 --exec-command=kubelogin
+    fi
+    kubectl config set-context aks --cluster=aks --user=aks
+    kubectl config use-context aks ;;
+  "account get-access-token"*) echo aks-token ;;
+esac
